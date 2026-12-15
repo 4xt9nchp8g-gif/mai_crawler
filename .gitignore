@@ -1,0 +1,17 @@
+# Собранные приложения
+/mai-crawler
+/bin/
+/dist/
+*.test
+coverage.out
+
+# Локальные настройки и секреты
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
+
+# Локальная выгрузка проекта
+/project.txt

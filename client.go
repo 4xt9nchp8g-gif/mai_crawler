@@ -3,9 +3,12 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -13,26 +16,82 @@ import (
 )
 
 // NewSafeClient настраивает клиент с пулом сокетов и жестким таймаутом
-func NewSafeClient() *http.Client {
+func NewSafeClient() (*http.Client, error) {
+	data, err := os.ReadFile("certs/Russian_Trusted_CA.pem")
+	if err != nil {
+		return nil, fmt.Errorf("чтение сертификата МАИ: %w", err)
+	}
+
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("загрузка системных сертификатов: %w", err)
+	}
+
+	rootAdded := false
+
+	for len(data) > 0 {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("разбор сертификата: %w", err)
+		}
+
+		// В файле есть и промежуточный сертификат.
+		// Добавляем в доверенные только ожидаемый корневой.
+		if cert.Subject.CommonName != "Russian Trusted Root CA" {
+			continue
+		}
+		if !cert.IsCA {
+			continue
+		}
+		if err := cert.CheckSignatureFrom(cert); err != nil {
+			return nil, fmt.Errorf("самоподпись корневого сертификата: %w", err)
+		}
+
+		roots.AddCert(cert)
+		rootAdded = true
+	}
+
+	if !rootAdded {
+		return nil, fmt.Errorf("Russian Trusted Root CA не найден в PEM-файле")
+	}
+
 	transport := &http.Transport{
-		MaxIdleConns:        100,              // Всего до 100 открытых сокетов в пуле
-		MaxIdleConnsPerHost: 20,               // К одному хосту до 20 сокетов (лечим дефолт Go = 2)
-		IdleConnTimeout:     90 * time.Second, // Сокет без дела закрывается через 90 сек
-		TLSHandshakeTimeout: 2 * time.Second,  // Предохранитель зависания шифрования
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 2 * time.Second,
+		TLSClientConfig: &tls.Config{
+			RootCAs:    roots,
+			MinVersion: tls.VersionTLS12,
+		},
 	}
 
 	return &http.Client{
 		Transport: transport,
-		Timeout:   5 * time.Second, // ЖЕСТКИЙ ЛИМИТ: если сервер не ответил за 5 сек — обрыв!
-	}
+		Timeout:   5 * time.Second,
+	}, nil
 }
 
 func ReadLinesFromFile(path string) ([]string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("Не удалось открыть файл %s : %w", path, err)
+		return nil, fmt.Errorf("не удалось открыть файл %s : %w", path, err)
 	}
-	defer file.Close()
+	defer func() {
+		if err := file.Close(); err != nil {
+			slog.Warn("ошибка закрытия файла", slog.String("error", err.Error()))
+		}
+	}()
 	var lines []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -44,28 +103,44 @@ func ReadLinesFromFile(path string) ([]string, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("ошибка при сканировании файла: %w", err)
 	}
-	return lines, err
+	return lines, nil
 }
 
-func FetchAndDecodeSchedule(ctx context.Context, client *http.Client, url string, maxBytes int64) (*ScheduleResponse, error) {
+func FetchAndDecodeSchedule(
+	ctx context.Context,
+	client *http.Client,
+	url string,
+	maxBytes int64,
+) (*ScheduleResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("ошибка создания запроса: %w", err)
+		return nil, fmt.Errorf("создание запроса: %w", err)
 	}
+
 	req.Header.Set("User-Agent", "MAI-Crawler/1.0")
+	req.Header.Set("Accept", "application/json")
+
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("сетевой сбой: %w", err)
+		return nil, fmt.Errorf("загрузка расписания: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Warn("закрытие ответа", "error", err)
+		}
+	}()
+
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("сервер вернул статус: %d", resp.StatusCode)
+		return nil, fmt.Errorf("МАИ вернул HTTP %d", resp.StatusCode)
 	}
-	limitedStream := io.LimitReader(resp.Body, maxBytes)
-	var schedule ScheduleResponse
-	err = json.NewDecoder(limitedStream).Decode(&schedule)
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("Ошибка декодирования JSON: %w", err)
+		return nil, fmt.Errorf("чтение расписания: %w", err)
 	}
-	return &schedule, nil
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("расписание превышает лимит %d байт", maxBytes)
+	}
+
+	return ParseMAISchedule(data)
 }
